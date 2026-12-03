@@ -114,25 +114,20 @@ exclude = ["**/third_party/**"]
 # Check against the oldest supported Python version
 python-version = "3.11"
 
+[tool.ty]
+# Existing errors; new code is checked by every rule. Regenerate only when bumping
+# ty: `ty check --update-baseline` in the pre-commit hook environment.
+baseline = "tools/pre_commit/ty_baseline.json"
+
+[tool.ty.analysis]
+# Optional/extra dependencies are not installed in the pre-commit environment
+allowed-unresolved-imports = ["**"]
+
 [tool.ty.rules]
-# Minimize noise from optional/extra dependencies not installed in pre-commit environment
-import-not-found = "ignore"
-missing-attribute = "ignore"
-# TODO: Fix the existing errors and re-enable these rules one at a time
-invalid-argument-type = "ignore"
-missing-union-attribute = "ignore"
-not-subscriptable = "ignore"
+# Not checked by mypy either
 lost-keyword-for-regular-parameter = "ignore"
-not-callable = "ignore"
-unsupported-operator = "ignore"
 incompatible-mutable-override = "ignore"
-invalid-explicit-return = "ignore"
-invalid-assignment = "ignore"
-invalid-typed-dict-key = "ignore"
-not-iterable = "ignore"
-unknown-argument = "ignore"
-abstract-class-instantiation = "ignore"
-incompatible-method-override = "ignore"
+# Warnings
 possibly-missing-submodule = "ignore"
 deprecated = "ignore"
 redundant-condition = "ignore"
