@@ -881,13 +881,13 @@ def rocm_fp8_paged_mqa_logits(
     batch_size, next_n = q_fp8.shape[:2]
     block_size = kv_cache_fp8.shape[1]
 
-    # Block-flat (NORMAL) caches take the Triton path: C4A by ratio, others
-    # by explicit cache_layout. Flash/DSv3.2 also skip insert but write SHUFFLE.
-    if (
-        (_ON_GFX950 or _ON_GFX942)
-        and block_size > 1
-        and (cache_layout == "NORMAL" or _indexer_k_is_c4a_block_flat(compress_ratio))
-    ):
+    # Block-flat (NORMAL) caches take the Triton path on every ROCm arch that
+    # supports it: C4A by ratio, others by explicit cache_layout. Flash/DSv3.2
+    # also skip insert but write SHUFFLE, and keep the default path below.
+    block_flat = cache_layout == "NORMAL" or _indexer_k_is_c4a_block_flat(
+        compress_ratio
+    )
+    if block_size > 1 and block_flat and (_ON_GFX950 or _ON_GFX942 or _ON_RDNA):
         if block_size % 64 == 0:
             return rocm_fp8_paged_mqa_logits_triton(
                 q_fp8, kv_cache_fp8, weights, context_lens, block_tables, max_model_len
@@ -986,7 +986,7 @@ def rocm_fp8_paged_mqa_logits(
             context_lens,
             block_tables,
             max_model_len,
-            shuffled=indexer_k_cache_is_shuffled(block_size),
+            shuffled=indexer_k_cache_is_shuffled(block_size) and not block_flat,
         )
 
 

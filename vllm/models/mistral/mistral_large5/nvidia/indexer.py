@@ -652,6 +652,12 @@ class MistralLarge5Indexer(nn.Module):
             topk_indices_buffer,
             skip_k_cache_insert=self.use_fused_fp8,
             skip_topk_buffer_clear=self.use_fused_fp8,
+            # ML5's indexer cache is block-flat (values then scales), matching
+            # its fused writer and block-flat paged-logits readers. On ROCm the
+            # generic indexer writer/readers default to 16x16 SHUFFLE whenever
+            # block_size > 1, which breaks past-top-k retrieval, so select the
+            # block-flat layout explicitly.
+            cache_layout="NORMAL" if current_platform.is_rocm() else None,
         )
 
     def forward(self, hidden_states: torch.Tensor) -> torch.Tensor:
