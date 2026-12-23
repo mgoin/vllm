@@ -76,6 +76,19 @@ def _fused_post_pre_single_pass_supported() -> bool:
     return current_platform.is_cuda() and current_platform.has_device_capability(100)
 
 
+@cache
+def _specialize_fused_split(num_tokens: int, hidden_size: int, hc_mult: int) -> bool:
+    # On Hopper a fixed four-iteration loop exposes independent loads at low
+    # grid occupancy. At larger batches its register cost outweighs the gain.
+    return (
+        num_tokens <= 4
+        and hidden_size == 4096
+        and hc_mult == 4
+        and current_platform.is_cuda()
+        and current_platform.is_device_capability(90)
+    )
+
+
 def mhc_fused_post_pre_split_config(
     num_tokens: int, hidden_size: int, hc_mult: int
 ) -> tuple[int, int, int] | None:
@@ -500,7 +513,22 @@ def mhc_pre_big_fuse_with_norm_tilelang(
                         output_shared[i0_h * hidden_block + i1_h] = T.bfloat16(ol[i1_h])
 
             sumsq = T.alloc_fragment(1, T.float32)
-            T.reduce_sum(sumsq_per_pos, sumsq, dim=0)
+            if hidden_block == 1024 and not _MIX_ON_TRAILING_THREADS:
+                # Keep the CUDA FP32 sum in 0.1.12 order. 0.1.16 reduces each
+                # warp first, which can move the normalized output by one BF16 ULP.
+                stripes = T.reshape(sumsq_per_pos, (2, 64, 8))
+                partial = T.alloc_local(1, T.float32)
+                T.clear(partial)
+                for lane in T.Parallel(64):
+                    for k in T.unroll(16):
+                        partial[0] += stripes[k % 2, lane, k // 2]
+                # Collapse threads 32..95 pair matching lanes before shuffling.
+                exchange = T.alloc_shared(64, T.float32)
+                tid = T.get_thread_binding() - 32
+                exchange[tid] = partial[0]
+                sumsq[0] = T.warp_reduce_sum(partial[0] + exchange[tid ^ 32])
+            else:
+                T.reduce_sum(sumsq_per_pos, sumsq, dim=0)
             rsqrt_norm = T.alloc_fragment(1, T.float32)
             rsqrt_norm[0] = T.rsqrt(sumsq[0] / hidden_size + norm_eps)
 
@@ -703,11 +731,11 @@ def mhc_fused_tilelang(
     n_thr: int = 256,
     h_blk: int = 256,
     tile_n: int = 1,
-    split_k: int = 1,
+    split_k: int | None = None,
 ) -> tilelang.JITKernel:
     """Fused mhc post-mapping + pre-norm GEMM FMA."""
     m = T.dynamic("num_tokens")
-    split_k = T.dynamic("split_k")
+    split_k = T.dynamic("split_k") if split_k is None else split_k
     h = hidden
     h_blk = math.gcd(hidden, h_blk)
     h_per_split = h // split_k
@@ -1694,6 +1722,7 @@ class MhcFusedTileLangKernel(
         n_splits: int
         tile_n: int
         n_thr: int
+        static_split: bool = False
 
     @staticmethod
     def kernel() -> Any:
@@ -1715,6 +1744,7 @@ class MhcFusedTileLangKernel(
             n_splits=config[1],
             tile_n=config[0],
             n_thr=config[2],
+            static_split=_specialize_fused_split(num_tokens, hidden_size, hc_mult),
         )
 
     def get_warmup_keys(
@@ -1742,6 +1772,8 @@ class MhcFusedTileLangKernel(
             t
             for t in range(1, _FUSED_POST_PRE_MAX_TOKENS + 1)
             if mhc_fused_post_pre_split_config(t, hidden_size, hc_mult) == config
+            and _specialize_fused_split(t, hidden_size, hc_mult)
+            == compile_key.static_split
         )
         hc_mult3 = hc_mult * (2 + hc_mult)
         comb_mix = make_tilelang_warmup_tensor(
@@ -1782,6 +1814,7 @@ class MhcFusedTileLangKernel(
         tile_n, n_splits, n_thr = require_fused_post_pre_config(
             num_tokens, hidden_size, hc_mult
         )
+        static_split = _specialize_fused_split(num_tokens, hidden_size, hc_mult)
         yp_out = residual_in.new_empty(
             (n_splits, num_tokens, hc_mult3), dtype=torch.float32
         )
@@ -1802,7 +1835,9 @@ class MhcFusedTileLangKernel(
                 hidden_size,
                 hc_mult3,
             ),
-            dict(n_thr=n_thr, tile_n=tile_n),
+            dict(
+                n_thr=n_thr, tile_n=tile_n, split_k=n_splits if static_split else None
+            ),
             (yp_out, rp_out, residual_out),
         )
 

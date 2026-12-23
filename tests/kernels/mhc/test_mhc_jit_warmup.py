@@ -2,6 +2,7 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 """Validate JIT dispatch against pre-contract behavior."""
 
+from types import SimpleNamespace
 from typing import Any
 
 import pytest
@@ -156,7 +157,32 @@ def test_mhc_fused_dispatch_matches_the_launch_config(
         n_splits=n_splits,
         tile_n=tile_n,
         n_thr=n_thr,
+        static_split=(
+            num_tokens <= 4
+            and hidden_size == 4096
+            and current_platform.is_cuda()
+            and current_platform.is_device_capability(90)
+        ),
     )
+
+
+def test_mhc_fused_split_specialization_reaches_warmup(monkeypatch):
+    kernel = MhcFusedTileLangKernel()
+    cfg = SimpleNamespace(scheduler_config=SimpleNamespace(max_num_batched_tokens=32))
+    shape = dict(hidden_size=4096, hc_mult=4)
+    keys = kernel.get_warmup_keys(cfg, **shape)
+    assert set(keys) == {kernel.dispatch(num_tokens=n, **shape) for n in range(1, 33)}
+    launches = []
+    monkeypatch.setattr(
+        jit_warmup_tilelang_helper,
+        "compile_tilelang",
+        lambda impl, *args, **kwargs: launches.append((args[1].shape[0], kwargs)),
+    )
+    for key in keys:
+        kernel.compile(key)
+        tokens, kwargs = launches[-1]
+        assert kernel.dispatch(num_tokens=tokens, **shape) == key
+        assert kwargs["split_k"] == (key.n_splits if key.static_split else None)
 
 
 def test_mhc_fused_declines_shapes_it_cannot_tile() -> None:
